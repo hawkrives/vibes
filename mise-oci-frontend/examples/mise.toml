@@ -1,0 +1,29 @@
+# syntax=ghcr.io/hawkrives/mise-oci-frontend:latest
+#
+# This file is BOTH a normal mise config AND a buildx build definition.
+# The leading `# syntax=` line is an ordinary TOML comment, so `mise` ignores
+# it, while buildx reads it to pull the custom frontend.
+#
+# Build a layered toolbox image (one layer per tool). Because the frontend
+# runs mise inside BuildKit's Linux worker, this produces correct Linux images
+# even from a macOS host, for whatever platform(s) you request:
+#
+#   docker buildx build -f mise.toml -t my-toolbox .
+#   docker buildx build -f mise.toml --platform linux/amd64,linux/arm64 -t my-toolbox .
+#   docker run --rm my-toolbox node --version   # NODE_ENV is baked in too
+#
+# Swap the base image if you want something other than the default mise image:
+#
+#   docker buildx build -f mise.toml --build-arg BASE_IMAGE=ubuntu:24.04 .
+
+[tools]
+node = "20"
+python = "3.12"
+ripgrep = "latest"
+jq = "1.7"
+
+# The [env] table is captured via `mise env --json` and baked into the image
+# config, so these are real environment variables in the resulting image.
+[env]
+NODE_ENV = "production"
+APP_HOME = "/srv/app"
