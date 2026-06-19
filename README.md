@@ -31,6 +31,20 @@ Comprehensive documentation for GitLab CI/CD components, structured using the Di
 
 See the [GitLab CI/CD Component README](./gitlab-ci-component/README.md) for more details.
 
+### [mise OCI buildx frontend](./mise-oci-frontend)
+
+An example custom Docker buildx (`#syntax`) frontend, written in Go, that turns
+a [mise](https://mise.jdx.dev) config file into a layered OCI image — one layer
+per tool — in the spirit of [`mise oci build`](https://mise.jdx.dev/cli/oci.html).
+
+**Features:**
+- Implements the BuildKit gateway protocol as a `#syntax` frontend
+- Reads a `mise.toml` `[tools]` table and emits one image layer per tool
+- Configurable base image via `--build-arg BASE_IMAGE`
+- Unit-tested TOML config parser
+
+See the [mise OCI frontend README](./mise-oci-frontend/README.md) for more details.
+
 ## Development
 
 ### Prerequisites
