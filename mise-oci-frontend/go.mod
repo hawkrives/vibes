@@ -4,13 +4,13 @@ go 1.21
 
 require (
 	github.com/BurntSushi/toml v1.4.0
+	github.com/containerd/containerd v1.7.13
 	github.com/moby/buildkit v0.13.2
 	github.com/opencontainers/image-spec v1.1.0
 	github.com/pkg/errors v0.9.1
 )
 
 require (
-	github.com/containerd/containerd v1.7.13 // indirect
 	github.com/containerd/continuity v0.4.3 // indirect
 	github.com/containerd/log v0.1.0 // indirect
 	github.com/containerd/ttrpc v1.2.2 // indirect

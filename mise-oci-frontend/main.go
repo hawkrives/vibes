@@ -1,11 +1,20 @@
 // Command mise-oci-frontend is a custom BuildKit (Docker buildx) frontend.
 //
-// It implements the BuildKit gateway protocol so that it can be used as a
+// It implements the BuildKit gateway protocol so it can be used as a
 // "#syntax" frontend. Instead of a Dockerfile, the build input is a mise
-// config file (https://mise.jdx.dev). The frontend reads the [tools] table
-// and produces a layered OCI image — one layer per tool — by installing each
-// tool with `mise use --global`, much like `mise oci build`
-// (https://mise.jdx.dev/cli/oci.html).
+// config file (https://mise.jdx.dev). The frontend reads the config and
+// produces a layered OCI image — one layer per tool — with the fully
+// resolved mise environment baked into the image config, much like
+// `mise oci build` (https://mise.jdx.dev/cli/oci.html).
+//
+// Why a frontend instead of `mise oci build`?
+//
+// `mise oci build` runs mise on the host, so it installs tools for the host's
+// OS/arch — a macOS host cannot build a correct linux/arm64 image. A BuildKit
+// frontend instead emits a low-level build graph (LLB) that BuildKit executes
+// inside Linux containers on the *requested target platform* (using QEMU for
+// cross-arch). So `docker buildx build --platform linux/arm64 -f mise.toml .`
+// produces a real Linux/arm64 image regardless of the host.
 //
 // Usage (see ./examples):
 //
@@ -13,20 +22,23 @@
 //	#syntax=ghcr.io/hawkrives/mise-oci-frontend:latest
 //	[tools]
 //	node = "20"
-//	python = "3.12"
+//	[env]
+//	NODE_ENV = "production"
 //
-//	docker buildx build -f mise.toml -t my-toolbox .
+//	docker buildx build -f mise.toml --platform linux/amd64,linux/arm64 .
 package main
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/containerd/containerd/platforms"
 	"github.com/moby/buildkit/client/llb"
 	"github.com/moby/buildkit/exporter/containerimage/exptypes"
 	"github.com/moby/buildkit/frontend/gateway/client"
@@ -40,19 +52,23 @@ import (
 const (
 	localNameDockerfile = "dockerfile"
 	keyFilename         = "filename"
+	keyPlatform         = "platform"
 	keyBaseImage        = "build-arg:BASE_IMAGE"
 )
 
 // defaultBaseImage already ships the `mise` binary, so we only need to run
-// `mise use` on top of it. Override per-build with --build-arg BASE_IMAGE=...
+// `mise install` on top of it. Override per-build with --build-arg BASE_IMAGE.
 const defaultBaseImage = "docker.io/jdxcode/mise:latest"
 
-// mise's default install/data locations when running as root. Shims placed
-// here expose every installed tool on PATH.
+// Paths and locations used inside the build. We embed the config at a fixed
+// path and point mise at it so the *entire* config (tools, [env], settings)
+// drives the build — and remains available at runtime.
 const (
-	miseDataDir = "/root/.local/share/mise"
-	miseShims   = miseDataDir + "/shims"
-	imagePath   = miseShims + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	miseDataDir    = "/root/.local/share/mise"
+	miseShims      = miseDataDir + "/shims"
+	miseConfigPath = "/etc/mise/config.toml"
+	miseEnvPath    = "/etc/mise/env.json"
+	imagePath      = miseShims + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 )
 
 func main() {
@@ -70,11 +86,14 @@ func build(ctx context.Context, c client.Client) (*client.Result, error) {
 		filename = "mise.toml"
 	}
 
-	cfg, err := readConfig(ctx, c, filename)
+	configData, err := readConfigFile(ctx, c, filename)
 	if err != nil {
 		return nil, err
 	}
-
+	cfg, err := parseConfig(configData)
+	if err != nil {
+		return nil, err
+	}
 	tools := cfg.tools()
 	if len(tools) == 0 {
 		return nil, errors.Errorf("%s declared no tools under a [tools] table", filename)
@@ -85,55 +104,116 @@ func build(ctx context.Context, c client.Client) (*client.Result, error) {
 		baseImage = defaultBaseImage
 	}
 
-	// Build the layered state: start from the base mise image, then add one
-	// exec layer per tool so the resulting OCI image is cleanly layered and
-	// cacheable tool-by-tool.
-	state := llb.Image(baseImage, llb.WithCustomNamef("FROM %s", baseImage)).
+	targets, err := targetPlatforms(opts)
+	if err != nil {
+		return nil, err
+	}
+
+	res := client.NewResult()
+	expPlatforms := &exptypes.Platforms{Platforms: make([]exptypes.Platform, len(targets))}
+
+	for i, p := range targets {
+		ref, imgConfig, err := buildPlatform(ctx, c, p, baseImage, filename, configData, tools)
+		if err != nil {
+			return nil, errors.Wrapf(err, "platform %s", platforms.Format(p))
+		}
+
+		key := platforms.Format(p)
+		expPlatforms.Platforms[i] = exptypes.Platform{ID: key, Platform: p}
+
+		if len(targets) == 1 {
+			res.SetRef(ref)
+			res.AddMeta(exptypes.ExporterImageConfigKey, imgConfig)
+		} else {
+			res.AddRef(key, ref)
+			res.AddMeta(fmt.Sprintf("%s/%s", exptypes.ExporterImageConfigKey, key), imgConfig)
+		}
+	}
+
+	if len(targets) > 1 {
+		dt, err := json.Marshal(expPlatforms)
+		if err != nil {
+			return nil, err
+		}
+		res.AddMeta(exptypes.ExporterPlatformsKey, dt)
+	}
+
+	return res, nil
+}
+
+// buildPlatform produces the layered image for a single target platform and
+// returns the solved reference plus its OCI image config. All exec steps run
+// under platform p, so mise installs tools for p's OS/arch (cross-arch builds
+// use QEMU emulation in the BuildKit worker).
+func buildPlatform(ctx context.Context, c client.Client, p ocispecs.Platform, baseImage, filename string, configData []byte, tools []tool) (client.Reference, []byte, error) {
+	state := llb.Image(baseImage,
+		llb.Platform(p),
+		llb.WithCustomNamef("FROM %s", baseImage),
+	).
 		AddEnv("PATH", imagePath).
 		AddEnv("MISE_DATA_DIR", miseDataDir).
+		AddEnv("MISE_CONFIG_FILE", miseConfigPath).
 		AddEnv("MISE_YES", "1")
 
+	// Embed the full config so the whole of mise (tools, [env], settings)
+	// drives the build and is present at runtime.
+	state = state.File(
+		llb.Mkdir(path.Dir(miseConfigPath), 0o755, llb.WithParents(true)).
+			Mkfile(miseConfigPath, 0o644, configData),
+		llb.WithCustomNamef("embed %s", filename),
+	)
+
+	// Trust the embedded config so non-interactive install/env work.
+	state = state.Run(
+		llb.Shlexf("mise trust %s", miseConfigPath),
+		llb.WithCustomName("mise trust"),
+	).Root()
+
+	// One exec — and therefore one image layer — per tool, so bumping a single
+	// tool only invalidates that tool's blob (same property as `mise oci build`).
 	for _, t := range tools {
-		spec := t.name
-		if t.version != "" {
-			spec = t.name + "@" + t.version
-		}
 		state = state.Run(
-			llb.Shlexf("mise use --global %s", spec),
-			llb.WithCustomNamef("mise use %s", spec),
+			llb.Shlexf("mise install %s", t.spec()),
+			llb.WithCustomNamef("mise install %s", t.spec()),
 		).Root()
 	}
 
-	platform := ociPlatform()
-	def, err := state.Marshal(ctx, llb.Platform(platform))
+	// Capture the fully-resolved environment (PATH additions + [env] vars) so
+	// we can bake it into the image config, like `mise oci build` does.
+	state = state.Run(
+		llb.Args([]string{"sh", "-c", "mise env --json > " + miseEnvPath}),
+		llb.WithCustomName("mise env --json"),
+	).Root()
+
+	def, err := state.Marshal(ctx, llb.Platform(p))
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to marshal build definition")
+		return nil, nil, errors.Wrap(err, "failed to marshal build definition")
+	}
+	r, err := c.Solve(ctx, client.SolveRequest{Definition: def.ToPB()})
+	if err != nil {
+		return nil, nil, errors.Wrap(err, "failed to solve build")
+	}
+	ref, err := r.SingleRef()
+	if err != nil {
+		return nil, nil, err
 	}
 
-	res, err := c.Solve(ctx, client.SolveRequest{Definition: def.ToPB()})
+	envData, err := ref.ReadFile(ctx, client.ReadRequest{Filename: miseEnvPath})
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to solve build")
-	}
-	ref, err := res.SingleRef()
-	if err != nil {
-		return nil, err
+		return nil, nil, errors.Wrap(err, "failed to read resolved mise env")
 	}
 
-	imgConfig, err := imageConfig(platform, tools)
+	imgConfig, err := imageConfig(p, tools, envData)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-
-	out := client.NewResult()
-	out.AddMeta(exptypes.ExporterImageConfigKey, imgConfig)
-	out.SetRef(ref)
-	return out, nil
+	return ref, imgConfig, nil
 }
 
-// readConfig loads the mise config file out of the build context and parses
-// it. The file is fetched as its own tiny LLB op so we never need the full
-// build context for the metadata pass.
-func readConfig(ctx context.Context, c client.Client, filename string) (*miseConfig, error) {
+// readConfigFile loads the mise config file out of the build context. It is
+// fetched as its own tiny LLB op so the metadata pass never needs the full
+// build context.
+func readConfigFile(ctx context.Context, c client.Client, filename string) ([]byte, error) {
 	src := llb.Local(
 		localNameDockerfile,
 		llb.IncludePatterns([]string{filename}),
@@ -156,12 +236,41 @@ func readConfig(ctx context.Context, c client.Client, filename string) (*miseCon
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to read %s", filename)
 	}
-	return parseConfig(data)
+	return data, nil
+}
+
+// targetPlatforms parses buildx's "platform" option (comma-separated), falling
+// back to linux/amd64 when nothing is requested.
+func targetPlatforms(opts map[string]string) ([]ocispecs.Platform, error) {
+	raw := strings.TrimSpace(opts[keyPlatform])
+	if raw == "" {
+		return []ocispecs.Platform{platforms.Normalize(ocispecs.Platform{OS: "linux", Architecture: "amd64"})}, nil
+	}
+	var out []ocispecs.Platform
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		p, err := platforms.Parse(item)
+		if err != nil {
+			return nil, errors.Wrapf(err, "invalid platform %q", item)
+		}
+		out = append(out, platforms.Normalize(p))
+	}
+	return out, nil
 }
 
 type tool struct {
 	name    string
 	version string
+}
+
+func (t tool) spec() string {
+	if t.version == "" {
+		return t.name
+	}
+	return t.name + "@" + t.version
 }
 
 type miseConfig struct {
@@ -224,36 +333,22 @@ func decodeVersions(md toml.MetaData, prim toml.Primitive) []string {
 	return []string{""}
 }
 
-// ociPlatform is the platform the produced image targets. This example keeps
-// it simple with a single platform; a production frontend would read the
-// requested platforms from c.BuildOpts() and build a manifest list.
-func ociPlatform() ocispecs.Platform {
-	return ocispecs.Platform{OS: "linux", Architecture: "amd64"}
-}
-
-// imageConfig produces the OCI image config JSON that BuildKit attaches to the
-// exported image. The diff IDs / rootfs are filled in by the exporter.
-func imageConfig(platform ocispecs.Platform, tools []tool) ([]byte, error) {
+// imageConfig builds the OCI image config JSON BuildKit attaches to the export.
+// envData is the JSON map captured from `mise env --json`; its PATH and [env]
+// vars are baked into the image so tools work without re-activating mise.
+func imageConfig(p ocispecs.Platform, tools []tool, envData []byte) ([]byte, error) {
 	now := time.Now().UTC()
 
 	summary := make([]string, 0, len(tools))
 	for _, t := range tools {
-		if t.version == "" {
-			summary = append(summary, t.name)
-		} else {
-			summary = append(summary, t.name+"@"+t.version)
-		}
+		summary = append(summary, t.spec())
 	}
 
 	img := ocispecs.Image{
 		Created:  &now,
-		Platform: platform,
+		Platform: p,
 		Config: ocispecs.ImageConfig{
-			Env: []string{
-				"PATH=" + imagePath,
-				"MISE_DATA_DIR=" + miseDataDir,
-			},
-			Entrypoint: []string{"mise", "exec", "--"},
+			Env:        bakedEnv(envData),
 			Cmd:        []string{"bash"},
 			WorkingDir: "/",
 			Labels: map[string]string{
@@ -264,4 +359,38 @@ func imageConfig(platform ocispecs.Platform, tools []tool) ([]byte, error) {
 	}
 
 	return json.Marshal(img)
+}
+
+// bakedEnv merges the environment captured from `mise env --json` with the
+// locations mise needs at runtime, returning a sorted KEY=VALUE list.
+func bakedEnv(envData []byte) []string {
+	env := map[string]string{
+		"MISE_DATA_DIR":    miseDataDir,
+		"MISE_CONFIG_FILE": miseConfigPath,
+	}
+
+	// `mise env --json` emits a flat {"VAR":"value"} object. If the format is
+	// unexpected we fall back to a sane default PATH below.
+	var fromMise map[string]string
+	if len(envData) > 0 {
+		_ = json.Unmarshal(envData, &fromMise)
+	}
+	for k, v := range fromMise {
+		env[k] = v
+	}
+	if _, ok := env["PATH"]; !ok {
+		env["PATH"] = imagePath
+	}
+
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+env[k])
+	}
+	return out
 }

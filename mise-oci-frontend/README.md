@@ -22,11 +22,39 @@ docker run --rm my-toolbox node --version
 ```
 
 The result is an image with `node`, `python`, and `ripgrep` on `PATH`, each
-installed in its own image layer so they cache and update independently.
+installed in its own image layer so they cache and update independently — plus
+any `[env]` vars from the config baked into the image config.
 
 > ⚠️ This is an **example/demo** of the BuildKit frontend mechanism, not a
-> production tool. It targets a single platform (`linux/amd64`) and keeps the
-> LLB graph deliberately simple so the code is easy to read.
+> production tool. It keeps the LLB graph deliberately simple so the code is
+> easy to read.
+
+## Why a frontend instead of `mise oci build`?
+
+`mise oci build` runs mise **on the host**, so it installs tools for the host's
+OS/arch — a macOS host can't build a correct `linux/arm64` image because it
+would pull macOS tools. ([the mise docs call this out](https://mise.jdx.dev/cli/oci.html).)
+
+A BuildKit frontend sidesteps this entirely. It doesn't run the work itself; it
+emits a low-level build graph (LLB) that **BuildKit executes inside Linux
+containers on the requested target platform** (using QEMU emulation for
+cross-arch). So you don't need to manually spin up a Linux container — BuildKit
+*is* that container:
+
+```bash
+# Correct linux/arm64 + linux/amd64 images, even from a macOS host:
+docker buildx build -f mise.toml --platform linux/amd64,linux/arm64 -t my-toolbox .
+```
+
+The other goal is reuse: because the output is an ordinary OCI image in your
+buildx workflow, you can consume it as a base or as a named build context in
+another build:
+
+```bash
+docker buildx build \
+  --build-context toolbox=docker-image://my-toolbox \
+  -f Dockerfile .
+```
 
 ## What is a `#syntax` frontend?
 
@@ -47,26 +75,33 @@ mise config and a valid build definition.
 
 ## How this frontend works
 
-See [`main.go`](./main.go). The flow is:
+See [`main.go`](./main.go). For each requested platform the flow is:
 
 1. **Read the config.** `filename` (set by `-f`) is read out of the build
-   context via a tiny LLB `local` op and parsed as TOML.
-2. **Normalize the `[tools]` table.** Each entry may be a version string, a
-   list of versions, or an inline table (`{ version = "1.22" }`) — matching
-   mise's schema. Tools are sorted for deterministic, reproducible layers.
-3. **Build layered LLB.** Starting `FROM` a base image that ships `mise`
-   (`jdxcode/mise` by default), it runs `mise use --global <tool>@<version>`
-   **once per tool**. Each `Run` becomes its own image layer.
-4. **Attach an image config.** Sets `PATH` to include mise's shim directory,
-   a `mise exec --` entrypoint, and labels listing the bundled tools, then
-   returns it under `containerimage.config`.
+   context via a tiny LLB `local` op and parsed as TOML to enumerate tools.
+2. **Lean on mise.** Rather than reimplementing mise's logic, the frontend
+   embeds the *entire* config at `/etc/mise/config.toml` and points mise at it
+   (`MISE_CONFIG_FILE`), so tools, `[env]`, and settings all drive the build.
+3. **One layer per tool.** It runs `mise install <tool>@<version>` **once per
+   tool** (after `mise trust`), so bumping a single tool only invalidates that
+   tool's content blob — the same caching property as `mise oci build`. Tools
+   are sorted for deterministic, reproducible layers.
+4. **Bake the environment.** A final step captures `mise env --json` (PATH
+   additions + `[env]` vars + tool-provided vars like `GOROOT`) and the
+   frontend reads it back and writes it into the image config `Env`. Tools work
+   at runtime without re-activating mise.
+5. **Attach the image config** under `containerimage.config`, with the target
+   OS/arch and labels listing the bundled tools. Multiple platforms are
+   assembled into a manifest list.
 
 ```
-FROM jdxcode/mise:latest          ← base layer
-  └─ mise use --global jq@1.7     ← layer
-       └─ mise use --global node@20    ← layer
-            └─ mise use --global python@3.12   ← layer
-                 └─ mise use --global ripgrep@latest  ← layer
+FROM jdxcode/mise:latest              ← base layer
+  └─ embed /etc/mise/config.toml      ← layer
+       └─ mise install jq@1.7         ← layer
+            └─ mise install node@20        ← layer
+                 └─ mise install python@3.12   ← layer
+                      └─ mise install ripgrep@latest  ← layer
+                           └─ mise env --json (baked into image config)
 ```
 
 ### Options
@@ -74,7 +109,11 @@ FROM jdxcode/mise:latest          ← base layer
 | Option | How to pass | Default |
 | --- | --- | --- |
 | Config file | `-f <file>` | `mise.toml` |
+| Target platform(s) | `--platform <list>` | `linux/amd64` |
 | Base image | `--build-arg BASE_IMAGE=<ref>` | `docker.io/jdxcode/mise:latest` |
+
+Cross-arch builds (e.g. `linux/arm64` from an amd64 host) need QEMU/binfmt
+registered in the builder, e.g. `docker run --privileged --rm tonistiigi/binfmt --install all`.
 
 ## Building the frontend image
 
@@ -126,9 +165,13 @@ as-is.
 ## Relationship to `mise oci build`
 
 [`mise oci`](https://mise.jdx.dev/cli/oci.html) builds layered OCI images from
-a mise config directly, without a Docker daemon. This project reproduces that
-idea as a BuildKit frontend so the same `mise.toml` plugs into the existing
-`docker buildx` / `docker build` workflow, CI caching, and registry tooling.
+a mise config directly, without a Docker daemon. This project reproduces the
+same ideas — one layer per tool, embedded `[env]` vars — as a BuildKit frontend
+so the same `mise.toml` plugs into the existing `docker buildx` / `docker build`
+workflow, including multi-platform manifests, CI caching, and registry tooling.
+The key behavioral difference is *where the tools install*: `mise oci build`
+uses the host's mise, while this frontend installs inside BuildKit's Linux
+worker on the requested target platform.
 
 ## References
 
